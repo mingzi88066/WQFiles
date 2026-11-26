@@ -1,0 +1,54 @@
+name: Build IPA
+
+# Builds WQFiles.ipa on a macOS runner: build.sh needs full Xcode (swiftc for
+# the Shortcuts actions, actool, appintentsmetadataprocessor, codesign), none
+# of which exists outside macOS.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          for app in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app \
+                     /Applications/Xcode_26.4.1.app /Applications/Xcode_26.3.app \
+                     /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app \
+                     /Applications/Xcode_26.0.1.app; do
+            if [[ -d "$app" ]]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Regression suite (informational)
+        continue-on-error: true
+        run: bash tests/run_all_tests.sh
+
+      - name: Build WQFiles.ipa
+        env:
+          WQ_SKIP_PREFLIGHT: "1"
+        run: bash build.sh
+
+      - name: Show the action list the app was built with
+        run: |
+          unzip -p WQFiles.ipa 'Payload/WQFiles.app/Metadata.appintents/extract.actionsdata' \
+            | strings | grep -E 'WQ[A-Za-z]+Intent' | sort -u || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WQFiles-ipa
+          path: WQFiles.ipa
+          if-no-files-found: error
+          retention-days: 30
