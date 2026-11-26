@@ -50,6 +50,11 @@ WQShortcutResult *wq_shortcut_delete(NSString *path);
 // Apps, by bundle id (implemented with the Apps code in WQApps.m).
 // Clears Library/Caches and tmp. Needs the setting and Allow Deleting.
 WQShortcutResult *wq_shortcut_clean_caches(NSString *bundleID);
+// Every app and extension at once (implemented with the Cache Cleaner code in
+// WQCache.m): the Clean button with every row selected, without the list in
+// between. With `crashLogs`, the Crash Logs it lists go too. Needs the setting
+// and Allow Deleting.
+WQShortcutResult *wq_shortcut_clean_all_caches(BOOL crashLogs);
 // Backs up Documents and Library like Apps → Back Up. Needs the setting.
 WQShortcutResult *wq_shortcut_backup_app(NSString *bundleID);
 

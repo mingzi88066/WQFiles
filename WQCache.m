@@ -13,8 +13,10 @@
 #import "WQLaunchServices.h"
 #import "WQCacheSafety.h"
 #import "WQAccessSafety.h"
+#import "WQShortcuts.h"
 
 #import <errno.h>
+#import <fcntl.h>
 #import <sys/stat.h>
 #import <sys/xattr.h>
 
@@ -1408,3 +1410,142 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
 }
 
 @end
+
+#pragma mark - Shortcuts: clean every app at once
+
+// The row the scan makes for an app, without measuring: an app's
+// Library/Caches and tmp, with the same identity snapshot and the same
+// safety checks. `limited` marks what the scan would have shown but the clean
+// skips (no token, a link on the way, no identifier).
+static WQCacheItem *WQCacheMakeAppItem(NSString *container)
+{
+    if (!WQCacheSafetyHasNoSymlinkAncestry(container, NO)) return nil;
+    BOOL granted = wq_grant(container);   // one token for the whole container
+    NSString *caches = [container stringByAppendingPathComponent:@"Library/Caches"];
+    NSString *tmp = [container stringByAppendingPathComponent:@"tmp"];
+    BOOL safeCaches = WQCacheSafetyTargetMatchesContainer(caches, container, @"Library/Caches");
+    BOOL safeTmp = WQCacheSafetyTargetMatchesContainer(tmp, container, @"tmp");
+    NSString *bid = granted ? wq_container_label(container) : nil;
+    WQCacheItem *item = [WQCacheItem new];
+    item.bundleID = bid;
+    item.name = wq_display_name(bid) ?: bid ?: container.lastPathComponent;
+    item.targets = @[caches, tmp];
+    item.targetRecords = @[WQCacheTargetRecordForPath(caches, @"Library/Caches"),
+                           WQCacheTargetRecordForPath(tmp, @"tmp")];
+    item.containerPath = container;
+    WQCacheCaptureContainerIdentity(item);
+    item.limited = !granted || !safeCaches || !safeTmp || !bid.length || !item.containerIdentityKnown;
+    if (item.limited)
+        wq_log(@"shortcut: clean all: skipping %@ (%@)", container.lastPathComponent, bid ?: @"unknown app");
+    return item;
+}
+
+// The Crash Logs row, if the folder is there, safe and readable. Same checks
+// as the scan; a folder that can't be measured can still be emptied, but the
+// ones the Cleaner leaves out (iOS 27.0.1: mobile's Library/Logs) stay out.
+static WQCacheItem *WQCacheMakeCrashLogsItem(void)
+{
+    NSString *crashPath = nil;
+    for (NSString *candidate in WQCacheCrashLogCandidates()) {
+        struct stat cst;
+        if (lstat(candidate.fileSystemRepresentation, &cst) != 0 && (errno == EPERM || errno == EACCES)) wq_grant(candidate);
+        if (lstat(candidate.fileSystemRepresentation, &cst) == 0) { crashPath = candidate; break; }
+    }
+    if (!crashPath) return nil;
+    if (!WQCacheCrashPathIsSafe(crashPath) && !(wq_grant(crashPath) && WQCacheCrashPathIsSafe(crashPath))) {
+        wq_log(@"shortcut: clean all: Crash Logs path check failed: %@", WQCacheCrashPathProblem(crashPath));
+        return nil;
+    }
+    int fd = open(crashPath.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && (errno == EPERM || errno == EACCES) && wq_grant(crashPath))
+        fd = open(crashPath.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) close(fd);
+    else {
+        wq_log(@"shortcut: clean all: Crash Logs can't be read on this device (%@); left out", crashPath);
+        return nil;
+    }
+    WQCacheItem *item = [WQCacheItem new];
+    item.name = WQLocalized(@"Crash Logs");
+    item.targets = @[crashPath];
+    item.targetRecords = @[WQCacheTargetRecordForPath(crashPath, nil)];
+    item.crashLogs = YES;
+    return item;
+}
+
+WQShortcutResult *wq_shortcut_clean_all_caches(BOOL crashLogs)
+{
+    WQShortcutResult *refusal = wq_shortcut_refusal(YES);
+    if (refusal) return refusal;
+    return wq_shortcut_perform(crashLogs ? @"clean all caches and crash logs" : @"clean all caches",
+                               WQShortcutGateDelete, ^WQShortcutResult *{
+        WQScanCancellation *cancellation = [WQScanCancellation new];
+        NSArray<NSString *> *roots = @[@"/private/var/mobile/Containers/Data/Application",
+                                       @"/private/var/mobile/Containers/Data/PluginKitPlugin"];
+        NSMutableArray<WQCacheItem *> *items = [NSMutableArray new];
+        NSUInteger checkedContainers = 0, failedEnumerations = 0;
+        if (!wq_display_names_loaded()) wq_load_display_names();
+        NSString *home = [NSHomeDirectory() stringByResolvingSymlinksInPath];
+        for (NSString *root in roots) {
+            // The shared container list the Cache Cleaner uses (no full scan:
+            // a shortcut runs with nobody there to answer that question).
+            NSArray<NSString *> *containers = wq_enumerate(root, 0, cancellation, nil);
+            if (!containers) {
+                failedEnumerations++;
+                wq_log(@"shortcut: clean all: %@ enumeration failed", root.lastPathComponent);
+                continue;
+            }
+            checkedContainers += containers.count;
+            for (NSString *container in containers) @autoreleasepool {
+                // WQ Files' own caches stay: cleaning them while it runs is
+                // pointless, and the apps action refuses them too.
+                if ([[container stringByResolvingSymlinksInPath] isEqualToString:home]) continue;
+                WQCacheItem *item = WQCacheMakeAppItem(container);
+                if (item) [items addObject:item];
+            }
+        }
+        if (!checkedContainers && failedEnumerations)
+            return wq_shortcut_failure(WQLocalized(@"No app containers were found. Refresh, and check Log for the enumeration reason."));
+        if (crashLogs) {
+            WQCacheItem *logs = WQCacheMakeCrashLogsItem();
+            if (logs) [items addObject:logs];
+        }
+        unsigned long long freed = 0;
+        NSUInteger cleaned = 0, skipped = 0, failed = 0;
+        for (WQCacheItem *item in items) {
+            if (cancellation.isCancelled) break;
+            NSString *reason = nil;
+            if (!WQCacheValidateItem(item, &reason)) {
+                skipped++;
+                wq_log(@"shortcut: clean all: skipping %@: %@", item.name, reason ?: @"identity validation failed");
+                continue;
+            }
+            unsigned long long before = freed;
+            BOOL ok = YES;
+            for (WQCacheTargetRecord *record in item.targetRecords) {
+                // Again before each folder: the app may have changed meanwhile.
+                if (!WQCacheValidateItem(item, &reason)) {
+                    ok = NO;
+                    wq_log(@"shortcut: clean all: stopped before %@: %@", record.path, reason ?: @"identity validation failed");
+                    break;
+                }
+                if (!wq_purge_contents_cancellable(record.path, &freed, cancellation)) {
+                    ok = NO;
+                    if (cancellation.isCancelled) break;
+                }
+            }
+            if (!ok) failed++;
+            if (freed > before) cleaned++;
+        }
+        wq_log(@"shortcut: clean all: %lu containers checked, %lu cleaned, %lu skipped, %lu failed; %llu bytes freed",
+               (unsigned long)checkedContainers, (unsigned long)cleaned, (unsigned long)skipped,
+               (unsigned long)failed, freed);
+        // Nothing freed and something refused: not a success. A partly cleaned
+        // app is one (files an app holds open stay, as in the app).
+        if (!freed && failed && !cleaned)
+            return wq_shortcut_failure(WQLocalized(@"Some items could not be removed (see Log)"));
+        WQShortcutResult *result = [WQShortcutResult new];
+        result.ok = YES;
+        result.bytes = freed;
+        return result;
+    });
+}

@@ -221,7 +221,7 @@ for again after a week. Turning the setting off deletes the downloaded icons.
 
 ## Shortcuts
 
-WQ Files adds ten actions to the Shortcuts app, for shortcuts and automations.
+WQ Files adds eleven actions to the Shortcuts app, for shortcuts and automations.
 They run without opening WQ Files.
 
 | Action | Takes | Gives |
@@ -235,15 +235,23 @@ They run without opening WQ Files.
 | New Folder | name, folder path | the new path |
 | Delete File or Folder | item path | nothing |
 | Clean App Caches | bundle ID of an app or extension | bytes freed |
+| Clean All App Caches | optional Crash Logs | bytes freed |
 | Back Up App Data | bundle ID of an app | the backup folder |
+
+- **Clean All App Caches** is the Cache Cleaner's **Clean** with every row
+  selected in one action: it scans the apps and extensions itself, clears each
+  one's Library/Caches and tmp, and skips what it can't get at (no access, a
+  link on the way, an unknown identifier) instead of failing the whole run.
+  With **Crash Logs** on, the reports the Cache Cleaner lists are deleted too.
+  Nothing is backed up, as in the app.
 
 - **Paths** are full paths, as **Copy Path** in the file browser gives them.
   **Bundle IDs** come from **Copy Bundle ID** in Apps or the Cache Cleaner.
 - **List Folder** and **Get File** always work. Every other action needs
   **Settings → Allow Shortcuts to Change Files**, which is off until you turn
-  it on; Delete and Clean App Caches also need **Allow Deleting**. With the
-  switch on, a shortcut or automation changes files without asking each time,
-  so only run shortcuts you trust.
+  it on; Delete, Clean App Caches and Clean All App Caches also need **Allow
+  Deleting**. With the switch on, a shortcut or automation changes files
+  without asking each time, so only run shortcuts you trust.
 - The actions follow the app's rules: deleted files go to Recently Deleted, a
   replaced file is kept in Backups, Copy and Save File give "Name 2" for a
   name that is taken, and Move, Rename and New Folder refuse it. Container
